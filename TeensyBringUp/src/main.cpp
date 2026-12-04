@@ -34,9 +34,17 @@ constexpr uint8_t kErrorAdxlUnavailable = 1U << 1;
 constexpr uint8_t kErrorBmpInternal = 1U << 2;
 constexpr uint8_t kErrorAccelOverrun = 1U << 3;
 constexpr uint8_t kErrorBarometerLate = 1U << 4;
+constexpr uint8_t kErrorBusStuck = 1U << 5; //if SDA or SCL is stuck low, then the bus is stuck and needs to be reset 
+uint8_t errorFlags = 0;
 
 constexpr uint32_t kI2cTimeoutUs = 5000;
  
+constexpr uint8_t kWireSdaPin = 18;
+constexpr uint8_t kWireSclPin = 19; //I2C0
+constexpr uint8_t kWire1SdaPin = 17;
+constexpr uint8_t kWire1SclPin = 16; //I2C1
+
+
 inline unsigned long ul(uint32_t v) { return static_cast<unsigned long>(v); }
  
 constexpr int kRefEepromAddr = 0;
@@ -64,8 +72,18 @@ struct Timing { //This is for calculating bus budget
     *this = Timing();
   }
 };
+
+bool busLinesIdle(TwoWire& bus){ //This function checks if the I2C bus is idle by checking if both the SDA and SCL lines are high. If either line is low, it indicates that the bus is stuck and needs to be reset. The function returns true if the bus is idle and false if it is stuck. It also sets an error flag if the bus is stuck.  
+  const bool onWire0 = (&bus == &Wire);
+  const bool idle= digitalRead(onWire0 ? kWireSdaPin : kWire1SdaPin) && digitalRead(onWire0 ? kWireSclPin : kWire1SclPin);
+  if (!idle) {
+    errorFlags |= kErrorBusStuck;
+  }
+  return idle;
+}
  
 bool readRegister(TwoWire& bus, uint8_t address, uint8_t reg, uint8_t* data, uint8_t length, Timing* timing = nullptr) {
+  if (!busLinesIdle(bus)) return false; //Check before the transfer
   const uint32_t started = micros();
   bus.beginTransmission(address);
   bus.write(reg); //setup of the register and address to read from
@@ -78,6 +96,7 @@ bool readRegister(TwoWire& bus, uint8_t address, uint8_t reg, uint8_t* data, uin
 }
  
 bool writeRegister(TwoWire& bus, uint8_t address, uint8_t reg, uint8_t value) {
+  if (!busLinesIdle(bus)) return false; //Check before the transfer
   bus.beginTransmission(address);
   bus.write(reg);
   bus.write(value);
@@ -87,10 +106,31 @@ bool writeRegister(TwoWire& bus, uint8_t address, uint8_t reg, uint8_t value) {
   return ok && elapsed < kI2cTimeoutUs;
 }
 
-void restartBus(TwoWire& bus) {
+bool releaseBus(uint8_t sdaPin, uint8_t sclPin){
+  pinMode(sdaPin, INPUT);
+  pinMode(sclPin, OUTPUT_OPENDRAIN);
+  digitalWrite(sclPin, HIGH);
+  delayMicroseconds(5);
+  for (int i = 0; i < 9&&!digitalRead(sdaPin); ++i) { //try to clock out any stuck data
+    digitalWrite(sclPin, LOW);
+    delayMicroseconds(5);
+    digitalWrite(sclPin, HIGH);
+    delayMicroseconds(5);
+  }
+  pinMode(sdaPin, OUTPUT_OPENDRAIN);
+  digitalWrite(sdaPin, LOW);
+  delayMicroseconds(5);
+  digitalWrite(sdaPin, HIGH);
+  delayMicroseconds(5);
+  return digitalRead(sdaPin) && digitalRead(sclPin); //if both lines are high, then the bus is no longer stuck
+}
+
+bool restartBus(TwoWire& bus, uint8_t sdaPin, uint8_t sclPin){
   bus.end();
+  const bool released = releaseBus(sdaPin, sclPin);
   bus.begin();
   bus.setClock(kI2cClockHz);
+  return released;
 }
  
 class Barometer {
@@ -109,6 +149,11 @@ class Barometer {
   }
  
   bool read(float& pressurePa, float& temperatureC, uint8_t& fault) {
+    fault = 0xFF;
+    if (!busLinesIdle(bus_)){
+      ready_ = false;
+      return false; //if the bus is stuck, then the device is not ready to be read from
+    }
     const uint32_t started = micros();
     const bool readOk = bmp_.performReading();
     dataTiming_.record(micros() - started);
@@ -212,7 +257,6 @@ class Accelerometer {
 Barometer barometer(Wire);
 Accelerometer accelerometer(Wire1);
  
-uint8_t errorFlags = 0;
 uint32_t nextAccelUs = 0, nextBarometerUs = 0, nextReportUs = 0;
 uint32_t accelCount = 0, barometerCount = 0;
 uint32_t lastAccelCount = 0, lastBarometerCount = 0;
@@ -255,10 +299,11 @@ bool loadReference() {
   return true;
 }
 
-void setReferenceFrozen(bool frozen) {
-  if (groundCount < kGroundSamples) return; //if the ground count is less than the number of samples used to calculate the reference pressure, then do not allow the reference to be frozen
+ bool setReferenceFrozen(bool frozen) {
+  if (groundCount < kGroundSamples) return false; //if the ground count is less than the number of samples used to calculate the reference pressure, then do not allow the reference to be frozen
   referenceFrozen = frozen;
   saveReference();
+  return true;
 }
 
 void clearReference() {
@@ -281,7 +326,8 @@ void Recovery(uint32_t now) { //This function attempts to recover the barometer 
     errorFlags |= kErrorBmpUnavailable; //if the barometer is not ready, then set the error flag
     if (due(now, nextBmpRetryUs)) {
       nextBmpRetryUs = now + 1000000; //retry every second
-      restartBus(Wire); //restart the I2C bus to try to recover the barometer
+      const bool released=restartBus(Wire, kWireSdaPin, kWireSclPin); //restart the I2C bus to try to recover the barometer
+      Serial.printf("BUS,I2C0,released=%d\n", static_cast<int>(released));
       if (barometer.begin()) nextBarometerUs = micros();
     }
   }
@@ -292,7 +338,8 @@ void Recovery(uint32_t now) { //This function attempts to recover the barometer 
     errorFlags |= kErrorAdxlUnavailable; //if the accelerometer is not ready, then set the error flag
     if (due(now, nextAdxlRetryUs)) {
       nextAdxlRetryUs = now + 1000000; //retry every second
-      restartBus(Wire1); //restart the I2C bus to try to recover the accelerometer
+      const bool released=restartBus(Wire1, kWire1SdaPin, kWire1SclPin); //restart the I2C bus to try to recover the accelerometer
+      Serial.printf("BUS,I2C1,released=%d\n", static_cast<int>(released));
       if (accelerometer.begin()) nextAccelUs = micros();
     }
   }
@@ -366,8 +413,28 @@ void serviceCommands() { //This function services the serial commands, reading f
         Serial.println("FIFO,bypass_on");
         break;
       case 'r': case 'R':
+        if (referenceFrozen) {
+          Serial.println("REFERENCE,frozen,r_ignored");
+          break;
+          }
         clearReference();
         Serial.println("REFERENCE,cleared");
+        break;
+      case 'z': case 'Z': //Temporary command to freeze the reference.
+        if (setReferenceFrozen(true)) {
+          Serial.printf("REFERENCE,frozen,pressure_pa=%.2f\n",groundPa);
+        }
+        else {
+          Serial.println("REFERENCE,freeze_failed,no_reference");
+        }
+        break;
+      case 'u': case 'U': //Temporary command to unfreeze the reference.
+        if (setReferenceFrozen(false)) {
+          Serial.println("REFERENCE,unfrozen");
+        }
+        else {
+          Serial.println("REFERENCE,unfreeze_failed,no_reference");
+        }
         break;
     }
   }
